@@ -1,0 +1,26 @@
+{
+  "rules": {
+    "control-workspaces": {
+      "$workspace": {
+        "accessCode": {
+          ".read": "auth != null",
+          ".write": "auth != null && !data.exists() && newData.val() == $workspace",
+          ".validate": "newData.val() == $workspace"
+        },
+        "members": {
+          "$uid": {
+            ".read": "auth != null && auth.uid == $uid",
+            ".write": "auth != null && auth.uid == $uid",
+            ".validate": "newData.val() == $workspace"
+          }
+        }
+      }
+    },
+    "cuenta-clara-workspaces": {
+      "$workspace": {
+        ".read": "auth != null && root.child('control-workspaces').child($workspace).child('members').child(auth.uid).val() == $workspace",
+        ".write": "auth != null && root.child('control-workspaces').child($workspace).child('members').child(auth.uid).val() == $workspace"
+      }
+    }
+  }
+}

@@ -1,25 +1,31 @@
 {
   "rules": {
+    "platform-admins": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": false
+      }
+    },
     "control-workspaces": {
+      ".read": "auth != null && root.child('platform-admins').child(auth.uid).val() == true",
+      ".write": "auth != null && root.child('platform-admins').child(auth.uid).val() == true",
       "$workspace": {
-        "accessCode": {
-          ".read": "auth != null",
-          ".write": "auth != null && !data.exists() && newData.val() == $workspace",
-          ".validate": "newData.val() == $workspace"
+        "status": {
+          ".read": "auth != null && root.child('control-workspaces').child($workspace).child('members').child(auth.uid).val() == root.child('control-workspaces').child($workspace).child('accessCode').val()"
         },
         "members": {
           "$uid": {
             ".read": "auth != null && auth.uid == $uid",
-            ".write": "auth != null && auth.uid == $uid",
-            ".validate": "newData.val() == $workspace"
+            ".write": "auth != null && auth.uid == $uid && !data.exists() && newData.val() == root.child('control-workspaces').child($workspace).child('accessCode').val() && root.child('control-workspaces').child($workspace).child('status').val() == 'active'",
+            ".validate": "newData.val() == root.child('control-workspaces').child($workspace).child('accessCode').val()"
           }
         }
       }
     },
     "cuenta-clara-workspaces": {
       "$workspace": {
-        ".read": "auth != null && root.child('control-workspaces').child($workspace).child('members').child(auth.uid).val() == $workspace",
-        ".write": "auth != null && root.child('control-workspaces').child($workspace).child('members').child(auth.uid).val() == $workspace"
+        ".read": "auth != null && root.child('control-workspaces').child($workspace).child('status').val() == 'active' && root.child('control-workspaces').child($workspace).child('members').child(auth.uid).val() == root.child('control-workspaces').child($workspace).child('accessCode').val()",
+        ".write": "auth != null && root.child('control-workspaces').child($workspace).child('status').val() == 'active' && root.child('control-workspaces').child($workspace).child('members').child(auth.uid).val() == root.child('control-workspaces').child($workspace).child('accessCode').val()"
       }
     }
   }

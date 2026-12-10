@@ -221,7 +221,7 @@
       .report-summary .stat-card { min-height: 98px; padding: 10px; }
       .report-summary .stat-value { font-size: 15px; }
       .report-summary .stat-top { font-size: 9px; }
-      .mobile-nav { position: fixed; inset: auto 0 0; z-index: 5; display: grid; grid-template-columns: repeat(7,1fr); padding: 7px 3px max(7px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: rgba(255,255,255,.96); }
+      .mobile-nav { position: fixed; inset: auto 0 0; z-index: 5; display: grid; grid-template-columns: repeat(var(--nav-count, 7), minmax(0,1fr)); padding: 7px 3px max(7px, env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: rgba(255,255,255,.96); }
       .mobile-nav button { display: grid; justify-items: center; gap: 3px; padding: 4px 1px; border: 0; color: #748078; background: transparent; font-size: 9px; }
       .mobile-nav button.active { color: var(--green-dark); font-weight: 750; }
       .mobile-nav span:first-child { font-size: 17px; }
@@ -244,9 +244,9 @@
     <section class="auth-card">
       <div class="brand" style="padding:0 0 20px"><div class="brand-mark">C</div><div><div class="brand-name">Cuenta Clara</div><div class="brand-caption">Ventas e inventario</div></div></div>
       <h1>Inicia sesión</h1>
-      <p>Ingresa con tu cuenta y el código de tu empresa para abrir su espacio de trabajo.</p>
+      <p>Clientes: ingresa el código de tu empresa. Administrador: inicia sesión dejando el código vacío.</p>
       <form id="cloudAuthForm">
-        <div class="field"><label for="authWorkspace">Código de la empresa</label><input id="authWorkspace" name="workspace" list="knownWorkspaces" required maxlength="40" autocomplete="organization" placeholder="****"><datalist id="knownWorkspaces"></datalist></div>
+        <div class="field"><label for="authWorkspace">Código de la empresa (solo clientes)</label><input id="authWorkspace" name="workspace" list="knownWorkspaces" maxlength="40" autocomplete="organization" placeholder="Ej.: CC-7K4M9Q2R8T3P"><datalist id="knownWorkspaces"></datalist></div>
         <div class="field"><label for="cloudEmail">Correo</label><input id="cloudEmail" name="email" type="email" required autocomplete="username"></div>
         <div class="field"><label for="cloudPassword">Contraseña</label><input id="cloudPassword" name="password" type="password" minlength="6" required autocomplete="current-password"></div>
         <div class="cloud-actions"><button type="submit" class="button primary" name="mode" value="login">Iniciar sesión</button><button type="submit" class="button" name="mode" value="create">Crear cuenta</button></div>
@@ -254,7 +254,7 @@
       <p class="auth-message" id="authMessage" aria-live="polite">Conectando...</p>
       <a class="auth-config-link" href="#" data-action="cloud-settings">Configurar conexión</a>
       <button type="button" class="button" style="width:100%;margin-top:12px" data-action="download-local-backup">Descargar copia local de datos</button>
-      <p style="margin:14px 0 0;font-size:10px">El código de empresa autoriza el acceso compartido al espacio. Compártelo solo con personas autorizadas; cada una debe crear su propia cuenta.</p>
+      <p style="margin:14px 0 0;font-size:10px">Cada cliente necesita una cuenta propia y el código único de su empresa. El administrador crea y entrega esos códigos.</p>
     </section>
   </main>
   <div class="shell" id="appShell" hidden>
@@ -298,9 +298,10 @@
       { id: "purchases", label: "Compras", icon: "⇩" },
       { id: "sales", label: "Ventas", icon: "◷" },
       { id: "credits", label: "Fiado", icon: "▣" },
-      { id: "reports", label: "Reportes", icon: "▤" }
+      { id: "reports", label: "Reportes", icon: "▤" },
+      { id: "help", label: "Manual", icon: "?" }
     ];
-    const titles = { home: "Resumen", sale: "Nueva venta", inventory: "Inventario", purchases: "Compras", sales: "Ventas", credits: "Fiado", reports: "Reportes" };
+    const titles = { home: "Resumen", sale: "Nueva venta", inventory: "Inventario", purchases: "Compras", sales: "Ventas", credits: "Fiado", reports: "Reportes", help: "Manual de uso", admin: "Administración" };
     const blankState = { version: 1, exchangeRate: 36.6, lowStockAt: 5, products: [], sales: [], purchases: [], credits: [], stockMovements: [], updatedAt: null };
     let state = structuredClone(blankState);
     let view = "home";
@@ -322,11 +323,17 @@
     let firebaseAuth = null;
     let firebaseDatabase = null;
     let cloudWorkspaceRef = null;
+    let cloudStatusRef = null;
     let cloudInitialized = false;
     let cloudPushQueue = Promise.resolve();
     let lowStockOnly = false;
     let currentWorkspace = null;
     let authGateError = "";
+    let isPlatformAdmin = false;
+    let authRouteSequence = 0;
+    let adminCompanies = [];
+    let adminCompaniesLoading = false;
+    let adminCompaniesError = "";
 
     function stateStorageKey(workspace) {
       return STORAGE_KEY + "-" + normalizeWorkspace(workspace);
@@ -414,6 +421,75 @@
       button.className = "sync-status" + (mode ? " " + mode : "");
     }
 
+    function licenseLabel(type) {
+      return ({
+        six_months: "6 meses",
+        one_year: "1 año",
+        lifetime: "Permanente"
+      })[type] || "Sin licencia";
+    }
+
+    function licenseMoney(value, currency) {
+      const amount = Number(value);
+      if (!Number.isFinite(amount)) return "—";
+      const formatted = new Intl.NumberFormat("es-NI", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount);
+      return (currency === "USD" ? "$" : "C$") + formatted;
+    }
+
+    function licenseExpiration(type, startedAt) {
+      if (type === "lifetime") return null;
+      const months = type === "six_months" ? 6 : type === "one_year" ? 12 : 0;
+      if (!months) throw new Error("Selecciona un tipo de licencia válido.");
+      const start = new Date(startedAt);
+      if (!Number.isFinite(start.getTime())) throw new Error("La fecha de inicio de licencia no es válida.");
+      const day = start.getUTCDate();
+      start.setUTCDate(1);
+      start.setUTCMonth(start.getUTCMonth() + months);
+      const lastDay = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate();
+      start.setUTCDate(Math.min(day, lastDay));
+      return start.toISOString();
+    }
+
+    function formatLicenseExpiration(value) {
+      if (!value) return "Sin vencimiento";
+      const date = new Date(value);
+      return Number.isFinite(date.getTime())
+        ? new Intl.DateTimeFormat("es-NI", { dateStyle: "medium", timeZone: "UTC" }).format(date)
+        : "Fecha no válida";
+    }
+
+    function stopWorkspaceSubscriptions() {
+      if (cloudWorkspaceRef) cloudWorkspaceRef.off();
+      if (cloudStatusRef) cloudStatusRef.off();
+      cloudWorkspaceRef = null;
+      cloudStatusRef = null;
+    }
+
+    function lockWorkspace(message) {
+      stopWorkspaceSubscriptions();
+      currentWorkspace = null;
+      state = structuredClone(blankState);
+      view = "home";
+      setSyncStatus("Acceso suspendido", "error");
+      showAuthGate(message);
+    }
+
+    function subscribeToWorkspaceStatus(workspace) {
+      if (cloudStatusRef) cloudStatusRef.off();
+      cloudStatusRef = firebaseDatabase.ref("control-workspaces/" + workspace + "/status");
+      cloudStatusRef.on("value", snapshot => {
+        const status = snapshot.val();
+        if (status === "active") return;
+        lockWorkspace(status === "expired"
+          ? "La licencia de esta empresa venció. Contacta al administrador para renovarla."
+          : "El acceso de esta empresa está suspendido. Contacta al administrador.");
+      }, error => {
+        console.error("No se pudo verificar el estado de la licencia.", error);
+        setSyncStatus("Error de licencia", "error");
+        showToast("No se pudo verificar el estado de la licencia. Revisa las reglas de Firebase.", true);
+      });
+    }
+
     function validCloudConfig(config) {
       return Boolean(config && config.apiKey && config.authDomain && config.databaseURL && config.projectId);
     }
@@ -425,52 +501,85 @@
       return normalizeWorkspace(cloudConfig && cloudConfig.workspace);
     }
 
-    function authorizeWorkspace(user, workspace) {
-      const accessCodeRef = firebaseDatabase.ref("control-workspaces/" + workspace + "/accessCode");
+    async function authorizeWorkspace(user, workspace, route) {
       const memberRef = firebaseDatabase.ref("control-workspaces/" + workspace + "/members/" + user.uid);
       setSyncStatus("Validando código...", "offline");
-      accessCodeRef.once("value").then(snapshot => {
-        if (snapshot.exists()) {
-          if (snapshot.val() !== workspace) {
-            throw Object.assign(new Error("El código de empresa no coincide."), { code: "WORKSPACE_MISMATCH" });
-          }
+      try {
+        const snapshot = await memberRef.once("value");
+        if (route !== authRouteSequence || !firebaseAuth.currentUser || firebaseAuth.currentUser.uid !== user.uid) return;
+        if (snapshot.val() !== workspace) await memberRef.set(workspace);
+        if (route !== authRouteSequence || !firebaseAuth.currentUser || firebaseAuth.currentUser.uid !== user.uid || workspaceKey() !== workspace) return;
+        const statusSnapshot = await firebaseDatabase.ref("control-workspaces/" + workspace + "/status").once("value");
+        if (route !== authRouteSequence || !firebaseAuth.currentUser || firebaseAuth.currentUser.uid !== user.uid) return;
+        if (statusSnapshot.val() !== "active") {
+          currentWorkspace = null;
+          state = structuredClone(blankState);
+          showAuthGate(statusSnapshot.val() === "expired"
+            ? "La licencia de esta empresa venció. Contacta al administrador para renovarla."
+            : "El código de empresa no existe o el acceso está suspendido. Contacta al administrador.");
+          setSyncStatus("Acceso rechazado", "error");
           return;
         }
-        return accessCodeRef.set(workspace).catch(error => {
-          if (error.code !== "PERMISSION_DENIED") throw error;
-          return accessCodeRef.once("value").then(currentSnapshot => {
-            if (!currentSnapshot.exists()) {
-              throw Object.assign(new Error("Las reglas no permiten inicializar la empresa."), { code: "WORKSPACE_SETUP_DENIED" });
-            }
-            if (currentSnapshot.val() !== workspace) {
-              throw Object.assign(new Error("El código de empresa no coincide."), { code: "WORKSPACE_MISMATCH" });
-            }
-          });
-        });
-      }).then(() => memberRef.once("value")).then(snapshot => {
-        if (snapshot && snapshot.val() === workspace) return;
-        return memberRef.set(workspace);
-      }).then(() => {
         authGateError = "";
+        view = "home";
         showAuthenticatedApp();
+        subscribeToWorkspaceStatus(workspace);
         subscribeToCloud();
-      }).catch(error => {
+      } catch (error) {
+        if (route !== authRouteSequence || !firebaseAuth.currentUser || firebaseAuth.currentUser.uid !== user.uid) return;
         console.error("No se pudo validar el código de empresa.", error);
         authGateError = error.code === "PERMISSION_DENIED"
-          ? "Firebase denegó la lectura. Publica las reglas de database.rules.json en Realtime Database."
-          : error.code === "WORKSPACE_SETUP_DENIED"
-          ? "Firebase permitió leer, pero no inicializar el espacio. Publica las reglas actualizadas de database.rules.json."
-          : error.code === "WORKSPACE_MISMATCH"
-          ? "El código de empresa no coincide con el registrado en Firebase."
-          : "No se pudo validar el código de empresa. Revisa el código y las reglas de Firebase.";
+          ? "Código de empresa incorrecto, empresa inactiva o reglas de Firebase no publicadas. Verifica el código y el estado de la empresa."
+          : "No se pudo abrir la empresa. Revisa el código y las reglas de Firebase.";
         currentWorkspace = null;
         state = structuredClone(blankState);
         setSyncStatus("Acceso rechazado", "error");
-        firebaseAuth.signOut().catch(signOutError => {
-          console.error("No se pudo cerrar la sesión después de rechazar el acceso.", signOutError);
-          showAuthGate(authGateError);
-        });
-      });
+        showAuthGate(authGateError);
+      }
+    }
+
+    async function handleAuthenticatedUser(user) {
+      const route = ++authRouteSequence;
+      stopWorkspaceSubscriptions();
+      currentWorkspace = null;
+      state = structuredClone(blankState);
+      try {
+        const adminSnapshot = await firebaseDatabase.ref("platform-admins/" + user.uid).once("value");
+        if (route !== authRouteSequence || !firebaseAuth.currentUser || firebaseAuth.currentUser.uid !== user.uid) return;
+        isPlatformAdmin = adminSnapshot.val() === true;
+        if (isPlatformAdmin) {
+          currentWorkspace = null;
+          state = structuredClone(blankState);
+          view = "admin";
+          showAuthenticatedApp();
+          setSyncStatus("Administrador", "connected");
+          await loadAdminCompanies();
+          return;
+        }
+        const workspace = workspaceKey();
+        if (!workspace) {
+          currentWorkspace = null;
+          state = structuredClone(blankState);
+          showAuthGate("Ingresa el código de empresa que te compartieron.");
+          setSyncStatus("Código requerido", "offline");
+          return;
+        }
+        if (!activateWorkspace(workspace)) {
+          showAuthGate("Ingresa el código de la empresa para continuar.");
+          return;
+        }
+        authorizeWorkspace(user, workspace, route);
+      } catch (error) {
+        if (route !== authRouteSequence) return;
+        console.error("No se pudo validar el rol de la cuenta.", error);
+        isPlatformAdmin = false;
+        const permissionDenied = error.code === "PERMISSION_DENIED";
+        const detail = error.code ? " (" + error.code + ")" : "";
+        showAuthGate(permissionDenied
+          ? "Las reglas de Realtime Database no permiten leer platform-admins/" + user.uid + ". Publica database.rules.json en la base indicada por databaseURL." + detail
+          : "No se pudo consultar Firebase (" + (error.code || error.message || "error desconocido") + "). Verifica databaseURL, conexión y reglas de Realtime Database.");
+        setSyncStatus(permissionDenied ? "Reglas de acceso" : "Error de acceso", "error");
+      }
     }
 
     function loadFirebaseScripts() {
@@ -514,24 +623,23 @@
           firebaseAuth.onAuthStateChanged(user => {
             if (user) {
               authGateError = "";
-              const workspace = workspaceKey();
-              if (!activateWorkspace(workspace)) {
-                showAuthGate("Ingresa el código de la empresa para continuar.");
-                return;
-              }
-              authorizeWorkspace(user, workspace);
+              handleAuthenticatedUser(user);
             } else {
-              if (cloudWorkspaceRef) cloudWorkspaceRef.off();
-              cloudWorkspaceRef = null;
+              authRouteSequence++;
+              stopWorkspaceSubscriptions();
               document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
               currentWorkspace = null;
+              isPlatformAdmin = false;
+              adminCompanies = [];
+              adminCompaniesError = "";
+              view = "home";
               state = structuredClone(blankState);
-              showAuthGate(authGateError || "Inicia sesión con tu correo, contraseña y código de empresa.");
+              showAuthGate(authGateError || "Inicia sesión con tu correo y contraseña. Los clientes también necesitan el código de empresa.");
               setSyncStatus("Inicia sesión", "offline");
             }
           });
         } else {
-          if (firebaseAuth.currentUser) subscribeToCloud();
+          if (firebaseAuth.currentUser) handleAuthenticatedUser(firebaseAuth.currentUser);
           else setSyncStatus("Inicia sesión", "offline");
         }
       } catch (error) {
@@ -678,6 +786,9 @@
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
       })[character]);
     }
+    function normalizeProductName(value) {
+      return String(value || "").normalize("NFC").trim().replace(/\s+/g, " ").toLocaleLowerCase("es");
+    }
     function id() {
       return window.crypto && typeof window.crypto.randomUUID === "function"
         ? window.crypto.randomUUID()
@@ -749,6 +860,9 @@
       return '<span class="badge">Disponible</span>';
     }
     function setView(next) {
+      if (isPlatformAdmin && next !== "admin") return showToast("La cuenta administradora solo puede acceder al panel de administración.", true);
+      if (next === "admin" && !isPlatformAdmin) return showToast("No tienes permiso para abrir Administración.", true);
+      if (!isPlatformAdmin && !navItems.some(item => item.id === next)) return showToast("No tienes permiso para abrir esa sección.", true);
       view = next;
       if (next === "sale") {
         cart = [];
@@ -757,10 +871,110 @@
       }
       render();
     }
+    function generateWorkspaceCode() {
+      if (!window.crypto || typeof window.crypto.getRandomValues !== "function") {
+        throw new Error("Este navegador no permite generar códigos seguros. Abre la aplicación desde HTTPS.");
+      }
+      const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      const bytes = new Uint8Array(12);
+      window.crypto.getRandomValues(bytes);
+      return "CC-" + Array.from(bytes, value => alphabet[value & 31]).join("");
+    }
+    async function loadAdminCompanies() {
+      if (!isPlatformAdmin || !firebaseDatabase) return;
+      adminCompaniesLoading = true;
+      adminCompaniesError = "";
+      if (view === "admin") render();
+      try {
+        const snapshot = await firebaseDatabase.ref("control-workspaces").once("value");
+        const workspaces = snapshot.val() || {};
+        adminCompanies = Object.entries(workspaces).map(([code, details]) => {
+          const record = details || {};
+          return {
+            code,
+            name: record.companyName || "Empresa sin nombre",
+            status: ["suspended", "expired"].includes(record.status) ? record.status : "active",
+            createdAt: record.createdAt || "",
+            licenseType: record.licenseType || "",
+            expiresAt: record.expiresAt || null,
+            contactName: record.contactName || "",
+            contactEmail: record.contactEmail || "",
+            contactPhone: record.contactPhone || "",
+            licensePrice: record.licensePrice == null || !Number.isFinite(Number(record.licensePrice)) ? null : Number(record.licensePrice),
+            licenseCurrency: record.licenseCurrency === "USD" ? "USD" : "NIO",
+            licenseHistory: Array.isArray(record.licenseHistory) ? record.licenseHistory : [],
+            memberCount: record.members ? Object.keys(record.members).length : 0
+          };
+        }).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+      } catch (error) {
+        console.error("No se pudieron cargar las empresas.", error);
+        adminCompaniesError = "No se pudo cargar la lista. Revisa las reglas de administración en Firebase.";
+      } finally {
+        adminCompaniesLoading = false;
+        if (view === "admin") render();
+      }
+    }
+    async function createCompanyRecord(company) {
+      if (!isPlatformAdmin || !firebaseDatabase) throw new Error("La sesión administradora no está disponible.");
+      const licenseType = company.licenseType;
+      const name = String(company.name || "").trim();
+      const licensePrice = Number(company.licensePrice);
+      const licenseCurrency = company.licenseCurrency;
+      if (!["six_months", "one_year", "lifetime"].includes(licenseType)) {
+        throw new Error("Selecciona un tipo de licencia válido.");
+      }
+      if (!name) throw new Error("Ingresa el nombre de la empresa.");
+      if (!Number.isFinite(licensePrice) || licensePrice < 0) throw new Error("Ingresa un monto válido para la licencia.");
+      if (!["NIO", "USD"].includes(licenseCurrency)) throw new Error("Selecciona una moneda válida.");
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const code = generateWorkspaceCode();
+        const reference = firebaseDatabase.ref("control-workspaces/" + code);
+        const createdAt = new Date().toISOString();
+        const expiresAt = licenseExpiration(licenseType, createdAt);
+        const record = {
+          companyName: name,
+          accessCode: code,
+          status: "active",
+          createdAt,
+          licenseType,
+          licenseStartedAt: createdAt,
+          expiresAt,
+          contactName: String(company.contactName || "").trim(),
+          contactEmail: String(company.contactEmail || "").trim(),
+          contactPhone: String(company.contactPhone || "").trim(),
+          licensePrice,
+          licenseCurrency,
+          licenseHistory: [{
+            soldAt: createdAt,
+            licenseType,
+            amount: licensePrice,
+            currency: licenseCurrency,
+            expiresAt
+          }]
+        };
+        const result = await new Promise((resolve, reject) => {
+          reference.transaction(
+            current => current === null ? record : undefined,
+            (error, committed) => {
+              if (error) reject(error);
+              else resolve(committed);
+            },
+            false
+          );
+        });
+        if (result) return code;
+      }
+      throw new Error("No se pudo reservar un código único. Inténtalo otra vez.");
+    }
     function renderNav() {
-      const links = navItems.map(item => '<button type="button" class="' + (view === item.id ? "active" : "") + '" data-view="' + item.id + '"><span class="nav-icon">' + item.icon + '</span>' + item.label + '</button>').join("");
+      const visibleItems = isPlatformAdmin ? [{ id: "admin", label: "Administración", icon: "⚙" }] : navItems;
+      const links = visibleItems.map(item => '<button type="button" class="' + (view === item.id ? "active" : "") + '" data-view="' + item.id + '"><span class="nav-icon">' + item.icon + '</span>' + item.label + '</button>').join("");
       document.getElementById("sideNav").innerHTML = links;
-      document.getElementById("mobileNav").innerHTML = navItems.map(item => '<button type="button" class="' + (view === item.id ? "active" : "") + '" data-view="' + item.id + '"><span>' + item.icon + '</span><span>' + item.label + '</span></button>').join("");
+      const mobileNav = document.getElementById("mobileNav");
+      mobileNav.style.setProperty("--nav-count", visibleItems.length);
+      mobileNav.innerHTML = visibleItems.map(item => '<button type="button" class="' + (view === item.id ? "active" : "") + '" data-view="' + item.id + '"><span>' + item.icon + '</span><span>' + item.label + '</span></button>').join("");
+      document.querySelector(".clock").hidden = isPlatformAdmin;
+      document.getElementById("displayCurrency").hidden = isPlatformAdmin;
     }
     function render() {
       renderNav();
@@ -772,7 +986,9 @@
         purchases: renderPurchases,
         sales: renderSales,
         credits: renderCredits,
-        reports: renderReports
+        reports: renderReports,
+        help: renderHelp,
+        admin: renderAdmin
       })[view]();
       if (view === "inventory") {
         const search = document.getElementById("inventorySearch");
@@ -846,6 +1062,7 @@
     }
     function renderPurchases() {
       const currency = currentCurrency();
+      const today = localDateKey(new Date());
       const sortedProducts = [...state.products].sort((a, b) => a.name.localeCompare(b.name, "es", { sensitivity: "base" }));
       const options = sortedProducts.map(product => '<option value="' + safe(product.id) + '">' + safe(product.name) + ' (' + quantityWithUnit(product.stock, productUnit(product)) + ')</option>').join("");
       const purchaseQuantityConstraints = quantityInputConstraints(sortedProducts.length ? productUnit(sortedProducts[0]) : "unidad");
@@ -857,7 +1074,7 @@
       }).join("") : '<tr><td colspan="6" class="empty">Aquí aparecerá el detalle de tus compras.</td></tr>';
       return '<div class="welcome"><div><h2>Registrar compra</h2><p>Al guardar una compra, la cantidad se suma al inventario.</p></div></div>' +
         (!state.products.length ? '<div class="notice">Primero crea un producto en Inventario. Luego podrás registrar compras y agregar existencias.</div>' : '') +
-        '<section class="panel"><div class="panel-heading"><h3>Detalle de compra</h3><span>Moneda: ' + (currency === "USD" ? "USD" : "NIO") + '</span></div><form id="purchaseForm"><div class="form-grid"><div class="field"><label for="purchaseDate">Fecha de compra</label><input id="purchaseDate" type="date" value="' + localDateKey(new Date()) + '" required></div><div class="field"><label for="purchaseSupplier">Proveedor</label><input id="purchaseSupplier" maxlength="80" required placeholder="Nombre del proveedor"></div><div class="field full"><label for="purchaseProduct">Producto</label><select id="purchaseProduct" required>' + options + '</select></div><div class="field"><label for="purchaseQuantity">Cantidad comprada</label><input id="purchaseQuantity" type="number" ' + purchaseQuantityConstraints + ' required placeholder="Ej.: 12"><small>Unidad: solo enteros. Litros o libras: hasta 2 decimales.</small></div><div class="field"><label for="purchaseCost">Costo por medida (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="purchaseCost" type="number" min="0" step="0.01" required inputmode="decimal" placeholder="0.00"></div><div class="field full"><label for="purchaseNote">Nota (opcional)</label><input id="purchaseNote" maxlength="100" placeholder="Factura o detalle"></div></div><div class="form-actions"><button class="button primary" type="submit" ' + (!state.products.length ? "disabled" : "") + '>Guardar compra y actualizar existencias</button></div></form></section><section class="panel" style="margin-top:16px"><div class="panel-heading"><h3>Tasa de cambio</h3><span>Córdobas por dólar</span></div><div class="field" style="max-width:260px"><label for="exchangeRate">1 USD equivale a</label><input id="exchangeRate" type="number" min="0.0001" step="0.0001" value="' + safe(state.exchangeRate) + '"></div><div class="form-actions"><button type="button" class="button" data-action="save-rate">Guardar tasa</button></div></section><section class="panel" style="margin-top:16px"><div class="panel-heading"><h3>Compras recientes</h3><span>Últimos 30 registros</span></div><div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Producto</th><th>Cantidad</th><th>Costo medida</th><th>Total compra</th></tr></thead><tbody>' + tableRows + '</tbody></table></div></section>';
+        '<section class="panel"><div class="panel-heading"><h3>Detalle de compra</h3><span>Moneda: ' + (currency === "USD" ? "USD" : "NIO") + '</span></div><form id="purchaseForm"><div class="form-grid"><div class="field"><label for="purchaseDate">Fecha de compra</label><input id="purchaseDate" type="date" min="' + today + '" max="' + today + '" value="' + today + '" required><small>Solo se permiten compras registradas hoy.</small></div><div class="field"><label for="purchaseSupplier">Proveedor</label><input id="purchaseSupplier" maxlength="80" required placeholder="Nombre del proveedor"></div><div class="field full"><label for="purchaseProduct">Producto</label><select id="purchaseProduct" required>' + options + '</select></div><div class="field"><label for="purchaseQuantity">Cantidad comprada</label><input id="purchaseQuantity" type="number" ' + purchaseQuantityConstraints + ' required placeholder="Ej.: 12"><small>Unidad: solo enteros. Litros o libras: hasta 2 decimales.</small></div><div class="field"><label for="purchaseCost">Costo por medida (' + (currency === "USD" ? "$" : "C$") + ')</label><input id="purchaseCost" type="number" min="0" step="0.01" required inputmode="decimal" placeholder="0.00"></div><div class="field full"><label for="purchaseNote">Nota (opcional)</label><input id="purchaseNote" maxlength="100" placeholder="Factura o detalle"></div></div><div class="form-actions"><button class="button primary" type="submit" ' + (!state.products.length ? "disabled" : "") + '>Guardar compra y actualizar existencias</button></div></form></section><section class="panel" style="margin-top:16px"><div class="panel-heading"><h3>Tasa de cambio</h3><span>Córdobas por dólar</span></div><div class="field" style="max-width:260px"><label for="exchangeRate">1 USD equivale a</label><input id="exchangeRate" type="number" min="0.0001" step="0.0001" value="' + safe(state.exchangeRate) + '"></div><div class="form-actions"><button type="button" class="button" data-action="save-rate">Guardar tasa</button></div></section><section class="panel" style="margin-top:16px"><div class="panel-heading"><h3>Compras recientes</h3><span>Últimos 30 registros</span></div><div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Producto</th><th>Cantidad</th><th>Costo medida</th><th>Total compra</th></tr></thead><tbody>' + tableRows + '</tbody></table></div></section>';
     }
     function saleStatusLabel(status) {
       return ({ successful: "Exitosa", exchanged: "Intercambiada", returned: "Devuelta", cancelled: "Cancelada" })[status || "successful"];
@@ -936,9 +1153,57 @@
       const outstandingForDate = credits.reduce((sum, credit) => sum + creditBalance(credit), 0);
       return '<div class="welcome"><div><h2>¿Cómo fue el día?</h2><p>Revisa ventas y ganancia por fecha.</p></div></div><section class="panel" style="margin-bottom:15px"><div class="field" style="max-width:230px"><label for="reportDate">Fecha del reporte</label><input id="reportDate" type="date" value="' + safe(reportDate) + '"></div></section><section class="report-summary">' + statCard("Total vendido", money(totals.sold, currency), totals.salesCount + " ventas", "↗") + statCard("Ganancia estimada", money(totals.profit, currency), "Ingresos menos costo de artículos", "◈") + statCard("Unidades vendidas", formatQuantity(totals.units), "Artículos individuales", "▦") + '</section><section class="panel" style="margin-bottom:16px"><div class="panel-heading"><h3>Detalle de ventas</h3><span>' + new Intl.DateTimeFormat("es-NI", { dateStyle: "long", timeZone: "UTC" }).format(new Date(reportDate + "T12:00:00Z")) + '</span></div><div class="table-wrap"><table><thead><tr><th>Hora</th><th>Productos vendidos</th><th>Total</th><th>Ganancia</th><th>Diferencia cambio</th><th>Recibido</th><th>Vuelto</th><th>Pago</th></tr></thead><tbody>' + rows + '</tbody></table></div></section><section class="report-summary">' + statCard("Total fiado", money(creditTotals.total, currency), creditTotals.count + " compras fiadas", "▣") + statCard("Ganancia estimada fiada", money(creditTotals.profit, currency), "Utilidad potencial de los artículos", "◈") + statCard("Saldo pendiente de esos fiados", money(outstandingForDate, currency), "Saldo actual de las compras de esta fecha", "◷") + '</section><section class="panel"><div class="panel-heading"><h3>Detalle de fiados</h3><span>Compras fiadas en la fecha seleccionada</span></div><div class="table-wrap"><table><thead><tr><th>Cliente</th><th>Artículos fiados</th><th>Total fiado</th><th>Ganancia estimada</th><th>Saldo actual</th><th>Estado</th></tr></thead><tbody>' + creditRows + '</tbody></table></div></section>';
     }
+    function renderHelp() {
+      return '<div class="welcome"><div><h2>Manual de uso</h2><p>Guía rápida para manejar las ventas e inventario de tu empresa.</p></div></div>' +
+        '<section class="panel"><div class="panel-heading"><h3>1. Inicia sesión y revisa tu negocio</h3></div><p>Entra con tu correo, contraseña y el código de empresa que te entregó el administrador. El código conecta tus datos con el espacio de tu empresa; no lo compartas con personas ajenas.</p></section>' +
+        '<section class="panel" style="margin-top:14px"><div class="panel-heading"><h3>2. Crea productos y registra compras</h3></div><p>En <strong>Inventario</strong>, selecciona <strong>Nuevo producto</strong> e indica nombre, unidad, costo y precio de venta. No se permiten nombres repetidos. El producto empieza con existencias en cero.</p><p>Luego, en <strong>Compras</strong>, registra proveedor, producto, cantidad y costo. La fecha solo puede ser la de hoy; al guardar, las existencias y el costo promedio se actualizan.</p></section>' +
+        '<section class="panel" style="margin-top:14px"><div class="panel-heading"><h3>3. Registra ventas o fiados</h3></div><p>En <strong>Nueva venta</strong>, agrega los productos y cantidades. Para una venta normal, registra cuánto recibiste y el método de pago; la página calcula el vuelto. Para una deuda, cambia a <strong>Fiado</strong> e indica el nombre del cliente. El inventario se descuenta al confirmar.</p></section>' +
+        '<section class="panel" style="margin-top:14px"><div class="panel-heading"><h3>4. Consulta movimientos y reportes</h3></div><p><strong>Ventas</strong> muestra el historial y permite marcar una venta como devuelta o intercambiada. <strong>Fiado</strong> permite registrar abonos y revisar saldos. En <strong>Reportes</strong> puedes consultar ventas y ganancias por fecha.</p></section>' +
+        '<section class="panel" style="margin-top:14px"><div class="panel-heading"><h3>5. Mantén tus datos seguros</h3></div><p>Los cambios se sincronizan con los demás usuarios autorizados de la misma empresa cuando hay conexión. Para descargar la copia local, cierra sesión desde el botón de sincronización y usa <strong>Descargar copia local de datos</strong> en la pantalla de acceso. Conserva el código de empresa y la contraseña en un lugar seguro.</p></section>';
+    }
+    function renderAdmin() {
+      if (!isPlatformAdmin) return '<section class="panel"><div class="empty">No tienes permiso para administrar empresas.</div></section>';
+      const rows = adminCompanies.length ? adminCompanies.map(company => {
+        const licenseExpired = company.licenseType !== "lifetime" && company.expiresAt && Date.parse(company.expiresAt) <= Date.now();
+        const statusLabel = company.status === "suspended"
+          ? "Suspendida"
+          : company.status === "expired"
+            ? "Vencida"
+            : licenseExpired
+              ? "Plazo vencido · aún activa"
+              : "Activa";
+        const actionLabel = company.status === "active" ? "Suspender" : "Reactivar";
+        const created = company.createdAt ? new Date(company.createdAt).toLocaleDateString("es-NI") : "—";
+        const licenseInfo = licenseLabel(company.licenseType) + " · " + (company.expiresAt ? "vence " + formatLicenseExpiration(company.expiresAt) : "sin vencimiento");
+        const statusClass = company.status !== "active" ? "out" : licenseExpired ? "low" : "";
+        const contactDetails = [
+          company.contactName ? "<strong>Contacto:</strong> " + safe(company.contactName) : "",
+          company.contactEmail ? "<br><strong>Correo:</strong> " + safe(company.contactEmail) : "",
+          company.contactPhone ? "<br><strong>Teléfono:</strong> " + safe(company.contactPhone) : ""
+        ].filter(Boolean).join("");
+        const historyRows = company.licenseHistory.filter(entry => entry && typeof entry === "object").slice(-50).reverse().map(entry => {
+          const date = entry.soldAt && Number.isFinite(Date.parse(entry.soldAt)) ? new Date(entry.soldAt).toLocaleDateString("es-NI") : "—";
+          return "<li>" + safe(date) + " · " + safe(licenseLabel(entry.licenseType)) + " · " + safe(licenseMoney(entry.amount, entry.currency)) + "</li>";
+        }).join("");
+        const toggleAction = company.status === "expired"
+          ? ""
+          : ' <button type="button" class="button small" data-admin-action="toggle-company" data-code="' + safe(company.code) + '" data-next-status="' + (company.status === "active" ? "suspended" : "active") + '">' + actionLabel + '</button>';
+        return '<tr><td class="product-cell"><strong>' + safe(company.name) + '</strong><span>Creada: ' + safe(created) + ' · Usuarios: ' + company.memberCount + '</span><details style="white-space:normal;margin-top:7px"><summary>Datos y pagos</summary><div style="min-width:190px;margin-top:5px">' + (contactDetails || "Sin datos de contacto") + '<br><strong>Historial de licencias:</strong><ul style="margin:4px 0;padding-left:17px">' + (historyRows || "<li>Sin movimientos registrados</li>") + '</ul></div></details></td><td><code>' + safe(company.code) + '</code></td><td><span class="badge ' + statusClass + '">' + statusLabel + '</span><span class="stat-note" style="display:block;margin-top:5px">' + safe(licenseInfo) + '</span><strong style="display:block;margin-top:5px">' + safe(licenseMoney(company.licensePrice, company.licenseCurrency)) + '</strong></td><td><button type="button" class="button small" data-admin-action="copy-code" data-code="' + safe(company.code) + '">Copiar código</button>' + toggleAction + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:7px"><select aria-label="Tipo de licencia para renovar" data-license-select="' + safe(company.code) + '" class="currency-select"><option value="six_months">6 meses</option><option value="one_year">1 año</option><option value="lifetime">Permanente</option></select><input aria-label="Monto de renovación" data-license-price="' + safe(company.code) + '" type="number" min="0" max="999999999" step="0.01" value="' + (company.licensePrice == null ? "" : safe(company.licensePrice)) + '" placeholder="Monto"><select aria-label="Moneda de renovación" data-license-currency="' + safe(company.code) + '" class="currency-select"><option value="NIO" ' + (company.licenseCurrency === "NIO" ? "selected" : "") + '>NIO</option><option value="USD" ' + (company.licenseCurrency === "USD" ? "selected" : "") + '>USD</option></select><button type="button" class="button small" data-admin-action="renew-license" data-code="' + safe(company.code) + '">Renovar</button></div></td></tr>';
+      }).join("") : '<tr><td colspan="4" class="empty">' + (adminCompaniesLoading ? "Cargando empresas..." : "Todavía no has creado empresas.") + '</td></tr>';
+      const errorNotice = adminCompaniesError ? '<div class="notice">' + safe(adminCompaniesError) + '</div>' : "";
+      return '<div class="welcome"><div><h2>Panel de administración</h2><p>Gestiona tus clientes, licencias, precios y acceso a sus espacios.</p></div><div style="display:flex;gap:8px"><button type="button" class="button" data-admin-action="refresh-companies">Actualizar lista</button><button type="button" class="button ghost-danger" data-cloud-action="logout">Cerrar sesión</button></div></div>' +
+        '<section class="panel" style="margin-bottom:16px"><div class="panel-heading"><h3>Crear empresa</h3><span>El código se genera aleatoriamente</span></div>' +
+        '<form id="companyCreateForm"><div class="form-grid"><div class="field"><label for="companyName">Nombre de la empresa</label><input id="companyName" name="name" maxlength="80" required placeholder="Ej.: Abarrotes La Central"></div><div class="field"><label for="companyContactName">Nombre del cliente o contacto</label><input id="companyContactName" name="contactName" maxlength="80" placeholder="Nombre del titular"></div><div class="field"><label for="companyContactEmail">Correo de contacto</label><input id="companyContactEmail" name="contactEmail" type="email" maxlength="120" placeholder="cliente@ejemplo.com"></div><div class="field"><label for="companyContactPhone">Teléfono</label><input id="companyContactPhone" name="contactPhone" type="tel" maxlength="30" placeholder="Número de contacto"></div><div class="field"><label for="companyLicense">Licencia inicial</label><select id="companyLicense" name="licenseType" required><option value="six_months">6 meses</option><option value="one_year">1 año</option><option value="lifetime">Permanente</option></select><small>El plazo comienza al crear la empresa. El vencimiento no suspende automáticamente el acceso.</small></div><div class="field"><label for="companyLicensePrice">Monto cobrado</label><input id="companyLicensePrice" name="licensePrice" type="number" min="0" max="999999999" step="0.01" required placeholder="0.00"></div><div class="field"><label for="companyLicenseCurrency">Moneda del cobro</label><select id="companyLicenseCurrency" name="licenseCurrency" required><option value="NIO">Córdobas (NIO)</option><option value="USD">Dólares (USD)</option></select><small>El monto se registra por cliente y no convierte la moneda.</small></div></div><div class="form-actions"><button class="button primary" type="submit">＋ Crear empresa y generar código</button></div></form>' +
+        '<p class="stat-note" style="margin-top:12px">El cliente necesitará este código y su propia cuenta de correo/contraseña. Guarda y entrega el código de forma privada.</p></section>' +
+        errorNotice +
+        '<section class="panel"><div class="panel-heading"><h3>Clientes y licencias</h3><span>' + adminCompanies.length + ' en total</span></div><div class="table-wrap"><table><thead><tr><th>Cliente</th><th>Código de acceso</th><th>Licencia y monto</th><th>Acciones</th></tr></thead><tbody>' + rows + '</tbody></table></div></section>';
+    }
     function openCloudDialog() {
       const config = cloudConfig || {};
       const userEmail = firebaseAuth && firebaseAuth.currentUser ? firebaseAuth.currentUser.email : "";
+      const sessionLabel = isPlatformAdmin && !currentWorkspace
+        ? "Cuenta administradora: "
+        : "Espacio compartido: ";
       document.getElementById("cloudDialogContent").innerHTML =
         '<div class="dialog-title"><h3>Sincronización entre teléfonos</h3><button type="button" class="icon-button" data-close-dialog="cloudDialog" aria-label="Cerrar">×</button></div>' +
         '<form id="cloudConfigForm"><div class="cloud-grid">' +
@@ -949,7 +1214,7 @@
         '</div><div class="form-actions"><button type="submit" class="button primary">Guardar configuración</button></div></form>' +
         '<hr style="border:0;border-top:1px solid var(--line);margin:17px 0">' +
         (userEmail
-          ? '<div class="notice">Sesión activa: <strong>' + safe(userEmail) + '</strong><br>Espacio compartido: <strong>' + safe(currentWorkspace || "") + '</strong>. Los cambios se sincronizan automáticamente.</div><div style="margin-top:8px"><button type="button" class="button ghost-danger" style="width:100%" data-cloud-action="logout">Cerrar sesión</button></div>'
+          ? '<div class="notice">Sesión activa: <strong>' + safe(userEmail) + '</strong><br>' + sessionLabel + '<strong>' + safe(currentWorkspace || "") + '</strong>' + (currentWorkspace ? ". Los cambios se sincronizan automáticamente." : "") + '</div><div style="margin-top:8px"><button type="button" class="button ghost-danger" style="width:100%" data-cloud-action="logout">Cerrar sesión</button></div>'
           : '<div class="notice">Inicia sesión desde la pantalla de acceso con tu correo, contraseña y código de empresa.</div>');
       document.getElementById("cloudDialog").showModal();
     }
@@ -1275,6 +1540,98 @@
         });
         return;
       }
+      if (target.dataset.adminAction === "refresh-companies") {
+        loadAdminCompanies();
+        return;
+      }
+      if (target.dataset.adminAction === "copy-code") {
+        const code = target.dataset.code || "";
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+          return showToast("No se pudo copiar automáticamente. Selecciona el código en la tabla.", true);
+        }
+        navigator.clipboard.writeText(code).then(() => {
+          showToast("Código copiado: " + code);
+        }).catch(error => {
+          console.error("No se pudo copiar el código.", error);
+          showToast("No se pudo copiar. Selecciona el código en la tabla.", true);
+        });
+        return;
+      }
+      if (target.dataset.adminAction === "toggle-company") {
+        if (!isPlatformAdmin || !firebaseDatabase) return showToast("No tienes permiso para modificar empresas.", true);
+        const code = normalizeWorkspace(target.dataset.code);
+        const nextStatus = target.dataset.nextStatus;
+        if (!code || !["active", "suspended"].includes(nextStatus)) return showToast("La empresa o el estado no son válidos.", true);
+        const company = adminCompanies.find(entry => entry.code === code);
+        if (nextStatus === "active" && company && company.expiresAt && Date.parse(company.expiresAt) <= Date.now()) {
+          return showToast("La licencia venció. Renueva la licencia antes de reactivar la empresa.", true);
+        }
+        target.disabled = true;
+        firebaseDatabase.ref("control-workspaces/" + code).update({ status: nextStatus }).then(() => {
+          showToast(nextStatus === "active" ? "Empresa reactivada." : "Empresa suspendida.");
+          return loadAdminCompanies();
+        }).catch(error => {
+          console.error("No se pudo cambiar el estado de la empresa.", error);
+          showToast("No se pudo actualizar la empresa. Revisa las reglas de Firebase.", true);
+        }).finally(() => {
+          if (target.isConnected) target.disabled = false;
+        });
+        return;
+      }
+      if (target.dataset.adminAction === "renew-license") {
+        if (!isPlatformAdmin || !firebaseDatabase) return showToast("No tienes permiso para renovar licencias.", true);
+        const code = normalizeWorkspace(target.dataset.code);
+        const selectedLicense = Array.from(document.querySelectorAll("[data-license-select]"))
+          .find(select => select.dataset.licenseSelect === code);
+        const priceInput = Array.from(document.querySelectorAll("[data-license-price]"))
+          .find(input => input.dataset.licensePrice === code);
+        const currencySelect = Array.from(document.querySelectorAll("[data-license-currency]"))
+          .find(select => select.dataset.licenseCurrency === code);
+        const licenseType = selectedLicense && selectedLicense.value;
+        if (!code || !["six_months", "one_year", "lifetime"].includes(licenseType)) return showToast("Selecciona un tipo de licencia válido.", true);
+        const licensePrice = Number(priceInput && priceInput.value);
+        const licenseCurrency = currencySelect && currencySelect.value;
+        if (!priceInput || priceInput.value.trim() === "" || !Number.isFinite(licensePrice) || licensePrice < 0 || licensePrice > 999999999) return showToast("Ingresa un monto válido para la renovación.", true);
+        if (!["NIO", "USD"].includes(licenseCurrency)) return showToast("Selecciona una moneda válida para la renovación.", true);
+        const company = adminCompanies.find(entry => entry.code === code);
+        if (!company) return showToast("No encontramos esa empresa.", true);
+        const licenseStartedAt = new Date().toISOString();
+        const expiresAt = licenseExpiration(licenseType, licenseStartedAt);
+        const sale = { soldAt: licenseStartedAt, licenseType, amount: licensePrice, currency: licenseCurrency, expiresAt };
+        target.disabled = true;
+        try {
+          firebaseDatabase.ref("control-workspaces/" + code).transaction(record => {
+            if (!record) return;
+            const history = Array.isArray(record.licenseHistory) ? record.licenseHistory : [];
+            const updated = {
+              ...record,
+              licenseType,
+              licenseStartedAt,
+              expiresAt,
+              expiredAt: null,
+              licensePrice,
+              licenseCurrency,
+              licenseHistory: [...history.slice(-49), sale]
+            };
+            if (record.status !== "suspended") updated.status = "active";
+            return updated;
+          }, (error, committed) => {
+            if (target.isConnected) target.disabled = false;
+            if (error) console.error("No se pudo renovar la licencia.", error);
+            if (error || !committed) {
+              showToast("No se pudo renovar la licencia. Revisa las reglas de Firebase e inténtalo de nuevo.", true);
+              return;
+            }
+            showToast("Licencia actualizada: " + licenseLabel(licenseType) + ".");
+            loadAdminCompanies();
+          }, false);
+        } catch (error) {
+          if (target.isConnected) target.disabled = false;
+          console.error("No se pudo iniciar la renovación de licencia.", error);
+          showToast("No se pudo iniciar la renovación de licencia.", true);
+        }
+        return;
+      }
       if (target.dataset.view) return setView(target.dataset.view);
       if (target.dataset.action === "low-stock") {
         lowStockOnly = true;
@@ -1429,6 +1786,41 @@
     });
 
     document.addEventListener("submit", event => {
+      if (event.target.getAttribute("id") === "companyCreateForm") {
+        event.preventDefault();
+        if (!isPlatformAdmin || !firebaseDatabase) return showToast("No tienes permiso para crear empresas.", true);
+        const form = new FormData(event.target);
+        const name = String(form.get("name") || "").trim();
+        const licenseType = String(form.get("licenseType") || "");
+        const licensePrice = Number(form.get("licensePrice"));
+        const licenseCurrency = String(form.get("licenseCurrency") || "");
+        if (!name) return showToast("Ingresa el nombre de la empresa.", true);
+        if (!["six_months", "one_year", "lifetime"].includes(licenseType)) return showToast("Selecciona un tipo de licencia válido.", true);
+        if (!Number.isFinite(licensePrice) || licensePrice < 0 || licensePrice > 999999999) return showToast("Ingresa un monto válido para la licencia.", true);
+        if (!["NIO", "USD"].includes(licenseCurrency)) return showToast("Selecciona una moneda válida.", true);
+        const company = {
+          name,
+          licenseType,
+          licensePrice,
+          licenseCurrency,
+          contactName: String(form.get("contactName") || "").trim(),
+          contactEmail: String(form.get("contactEmail") || "").trim(),
+          contactPhone: String(form.get("contactPhone") || "").trim()
+        };
+        const submitButton = event.target.querySelector('button[type="submit"]');
+        if (submitButton) submitButton.disabled = true;
+        createCompanyRecord(company).then(code => {
+          event.target.reset();
+          showToast("Empresa creada. Código para entregar: " + code);
+          return loadAdminCompanies();
+        }).catch(error => {
+          console.error("No se pudo crear la empresa.", error);
+          showToast("No se pudo crear la empresa. Revisa la conexión y las reglas de Firebase.", true);
+        }).finally(() => {
+          if (submitButton && submitButton.isConnected) submitButton.disabled = false;
+        });
+        return;
+      }
       if (event.target.getAttribute("id") === "creditPaymentForm") {
         event.preventDefault();
         return recordCreditPayment(false);
@@ -1448,12 +1840,11 @@
         }
         cloudConfig = config;
         localStorage.setItem(CLOUD_KEY, JSON.stringify(cloudConfig));
+        stopWorkspaceSubscriptions();
         cloudInitialized = false;
         firebaseApp = null;
         if (firebaseAuth) firebaseAuth = null;
         firebaseDatabase = null;
-        if (cloudWorkspaceRef) cloudWorkspaceRef.off();
-        cloudWorkspaceRef = null;
         initializeCloud();
         closeDialog("cloudDialog");
         showToast("Configuración guardada.");
@@ -1465,8 +1856,9 @@
         const workspace = normalizeWorkspace(form.get("workspace"));
         const authMessage = document.getElementById("authMessage");
         authGateError = "";
-        if (!workspace) {
-          if (authMessage) authMessage.textContent = "Ingresa un código de empresa válido.";
+        const mode = event.submitter ? event.submitter.value : "login";
+        if (mode === "create" && !workspace) {
+          if (authMessage) authMessage.textContent = "Los clientes necesitan el código que les entregó el administrador. Solo el administrador puede crear empresas.";
           return;
         }
         if (!validCloudConfig(cloudConfig)) {
@@ -1482,14 +1874,17 @@
         localStorage.setItem(CLOUD_KEY, JSON.stringify(cloudConfig));
         const email = String(form.get("email")).trim();
         const password = String(form.get("password"));
-        const mode = event.submitter ? event.submitter.value : "login";
         if (authMessage) authMessage.textContent = "Validando credenciales...";
+        const currentUser = firebaseAuth.currentUser;
+        const sameSignedInAccount = currentUser && currentUser.email && currentUser.email.toLocaleLowerCase("en") === email.toLocaleLowerCase("en");
         const operation = mode === "create"
           ? firebaseAuth.createUserWithEmailAndPassword(email, password)
-          : firebaseAuth.signInWithEmailAndPassword(email, password);
-        operation.then(() => {
-          rememberWorkspace(workspace);
-          if (authMessage) authMessage.textContent = "Acceso validado. Cargando datos de la empresa...";
+          : sameSignedInAccount
+            ? Promise.resolve({ user: currentUser })
+            : firebaseAuth.signInWithEmailAndPassword(email, password);
+        operation.then(credential => {
+          if (workspace) rememberWorkspace(workspace);
+          return handleAuthenticatedUser(credential.user);
         }).catch(error => {
           console.error(error);
           const message = error.code === "auth/email-already-in-use"
@@ -1525,10 +1920,11 @@
         const productId = String(form.get("id") || "");
         const existing = productId ? state.products.find(item => item.id === productId) : null;
         if (productId && !existing) return showToast("No encontramos ese producto para editar.", true);
-        const name = String(form.get("name")).trim();
+        const name = String(form.get("name") || "").trim().replace(/\s+/g, " ");
         const unit = String(form.get("unit") || "");
+        if (!normalizeProductName(name)) return showToast("Ingresa el nombre del producto.", true);
         if (!["unidad", "litro", "libra"].includes(unit)) return showToast("Selecciona una unidad de medida válida.", true);
-        if (state.products.some(item => item.id !== productId && item.name.toLocaleLowerCase("es") === name.toLocaleLowerCase("es"))) return showToast("Ya existe un producto con ese nombre.", true);
+        if (state.products.some(item => item.id !== productId && normalizeProductName(item.name) === normalizeProductName(name))) return showToast("Ya existe un producto con ese nombre. Los espacios repetidos no crean un nombre diferente.", true);
         const product = {
           id: productId || id(), name, sku: String(form.get("sku") || "").trim(),
           stock: existing ? existing.stock : 0,
@@ -1553,7 +1949,8 @@
         const costInput = Number(document.getElementById("purchaseCost").value);
         const supplier = document.getElementById("purchaseSupplier").value.trim();
         const purchaseDate = document.getElementById("purchaseDate").value;
-        if (!product || !validProductQuantity(enteredQuantity, product) || !Number.isFinite(costInput) || costInput < 0 || !supplier || !purchaseDate) return showToast("Revisa el producto, proveedor, fecha y cantidad: debe respetar su unidad de medida.", true);
+        if (purchaseDate !== localDateKey(new Date())) return showToast("La fecha de compra debe ser la de hoy.", true);
+        if (!product || !validProductQuantity(enteredQuantity, product) || !Number.isFinite(costInput) || costInput < 0 || !supplier) return showToast("Revisa el producto, proveedor y cantidad: debe respetar su unidad de medida.", true);
         const quantity = roundQuantity(enteredQuantity);
         const currency = currentCurrency();
         const newCost = costInput * (currency === "USD" ? state.exchangeRate : 1);

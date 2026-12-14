@@ -302,7 +302,7 @@
       { id: "help", label: "Manual", icon: "?" }
     ];
     const titles = { home: "Resumen", sale: "Nueva venta", inventory: "Inventario", purchases: "Compras", sales: "Ventas", credits: "Fiado", reports: "Reportes", help: "Manual de uso", admin: "Administración" };
-    const blankState = { version: 1, exchangeRate: 36.6, lowStockAt: 5, products: [], sales: [], purchases: [], credits: [], stockMovements: [], updatedAt: null };
+    const blankState = { version: 1, exchangeRate: 36.6, lowStockAt: 5, products: [], sales: [], purchases: [], credits: [], stockMovements: [], updatedAt: null, revision: null };
     let state = structuredClone(blankState);
     let view = "home";
     let cart = [];
@@ -326,6 +326,9 @@
     let cloudStatusRef = null;
     let cloudInitialized = false;
     let cloudPushQueue = Promise.resolve();
+    let cloudPushTimer = null;
+    let cloudPushHasLocalBackup = true;
+    let cloudSessionSequence = 0;
     let lowStockOnly = false;
     let currentWorkspace = null;
     let authGateError = "";
@@ -339,15 +342,40 @@
       return STORAGE_KEY + "-" + normalizeWorkspace(workspace);
     }
 
+    function normalizeState(data) {
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new Error("El estado debe ser un objeto.");
+      }
+      const normalized = { ...blankState, ...data };
+      ["products", "sales", "purchases", "credits", "stockMovements"].forEach(name => {
+        const collection = data[name];
+        if (collection === undefined || collection === null) {
+          normalized[name] = [];
+          return;
+        }
+        if (Array.isArray(collection)) {
+          normalized[name] = collection;
+        } else if (typeof collection === "object") {
+          const keys = Object.keys(collection);
+          const numericKeys = keys.every(key => /^(0|[1-9]\d*)$/.test(key));
+          normalized[name] = (numericKeys ? keys.sort((a, b) => Number(a) - Number(b)) : keys)
+            .map(key => collection[key]);
+        } else {
+          throw new Error("El campo " + name + " no es una colección.");
+        }
+        if (normalized[name].some(item => !item || typeof item !== "object" || Array.isArray(item))) {
+          throw new Error("El campo " + name + " contiene un registro inválido.");
+        }
+      });
+      return normalized;
+    }
+
     function loadState(storageKey) {
       try {
         const saved = localStorage.getItem(storageKey || STORAGE_KEY);
         if (!saved) return structuredClone(blankState);
         const data = JSON.parse(saved);
-        if (!data || !Array.isArray(data.products) || !Array.isArray(data.sales) || !Array.isArray(data.purchases) || (data.credits !== undefined && !Array.isArray(data.credits))) {
-          throw new Error("Los datos guardados no tienen el formato esperado.");
-        }
-        return { ...blankState, ...data };
+        return normalizeState(data);
       } catch (error) {
         console.error("No se pudieron leer los datos guardados.", error);
         return structuredClone(blankState);
@@ -459,6 +487,9 @@
     }
 
     function stopWorkspaceSubscriptions() {
+      cloudSessionSequence++;
+      clearTimeout(cloudPushTimer);
+      cloudPushTimer = null;
       if (cloudWorkspaceRef) cloudWorkspaceRef.off();
       if (cloudStatusRef) cloudStatusRef.off();
       cloudWorkspaceRef = null;
@@ -651,76 +682,134 @@
 
     function subscribeToCloud() {
       const workspace = currentWorkspace;
-      if (!firebaseDatabase || !firebaseAuth || !firebaseAuth.currentUser || !workspace) {
+      const userId = firebaseAuth && firebaseAuth.currentUser && firebaseAuth.currentUser.uid;
+      if (!firebaseDatabase || !userId || !workspace) {
         setSyncStatus("Configura empresa", "offline");
         return;
       }
+      setSyncStatus("Cargando datos...", "offline");
       if (cloudWorkspaceRef) cloudWorkspaceRef.off();
       cloudWorkspaceRef = firebaseDatabase.ref("cuenta-clara-workspaces/" + workspace + "/state");
       cloudWorkspaceRef.on("value", snapshot => {
+        if (currentWorkspace !== workspace || !firebaseAuth.currentUser || firebaseAuth.currentUser.uid !== userId) return;
         const remote = snapshot.val();
         if (!remote) {
-          pushCloudState();
+          scheduleCloudPush();
           return;
         }
-        if (!Array.isArray(remote.products) || !Array.isArray(remote.sales) || !Array.isArray(remote.purchases) || (remote.credits !== undefined && !Array.isArray(remote.credits))) return;
-        if (remote.updatedAt === state.updatedAt) return;
+        let normalizedRemote;
+        try {
+          normalizedRemote = normalizeState(remote);
+        } catch (error) {
+          console.error("Firebase devolvió un estado con un formato no válido.", { workspace, error });
+          setSyncStatus("Datos inválidos", "error");
+          showToast("Los datos de Firebase tienen un formato inesperado (" + error.message + "). No se reemplazó la copia local.", true);
+          return;
+        }
+        if ((normalizedRemote.revision && normalizedRemote.revision === state.revision) || (!normalizedRemote.revision && normalizedRemote.updatedAt === state.updatedAt)) {
+          setSyncStatus("Datos sincronizados", "connected");
+          return;
+        }
         const localUpdatedAt = Date.parse(state.updatedAt || "") || 0;
-        const remoteUpdatedAt = Date.parse(remote.updatedAt || "") || 0;
+        const remoteUpdatedAt = Date.parse(normalizedRemote.updatedAt || "") || 0;
         if (localUpdatedAt > remoteUpdatedAt) {
-          pushCloudState();
+          scheduleCloudPush();
           return;
         }
-        state = { ...blankState, ...remote };
-        localStorage.setItem(stateStorageKey(currentWorkspace), JSON.stringify(state));
+        state = normalizedRemote;
+        try {
+          localStorage.setItem(stateStorageKey(workspace), JSON.stringify(state));
+        } catch (error) {
+          console.error("No se pudo actualizar la copia local con los datos de Firebase.", error);
+          showToast("Los datos están en Firebase, pero no se pudo actualizar la copia local de este navegador.", true);
+        }
         render();
         setSyncStatus("Datos sincronizados", "connected");
       }, error => {
+        if (currentWorkspace !== workspace || !firebaseAuth.currentUser || firebaseAuth.currentUser.uid !== userId) return;
         console.error("No se pudo leer el espacio de trabajo.", error);
         setSyncStatus("Error de acceso", "error");
         showToast("Firebase rechazó el acceso a los datos. Revisa las reglas de seguridad.", true);
       });
-      setSyncStatus("Datos sincronizados", "connected");
     }
 
-    async function pushCloudState() {
+    function scheduleCloudPush(hasLocalBackup) {
       if (!firebaseAuth || !firebaseAuth.currentUser || !firebaseDatabase || !currentWorkspace) return;
+      clearTimeout(cloudPushTimer);
+      cloudPushHasLocalBackup = hasLocalBackup !== false;
+      setSyncStatus("Cambios pendientes...", "offline");
+      cloudPushTimer = setTimeout(() => {
+        cloudPushTimer = null;
+        pushCloudState(cloudPushHasLocalBackup);
+      }, 350);
+    }
+
+    function pushCloudState(hasLocalBackup) {
+      const workspace = currentWorkspace;
+      const userId = firebaseAuth && firebaseAuth.currentUser && firebaseAuth.currentUser.uid;
+      const sessionSequence = cloudSessionSequence;
+      const localBackupAvailable = hasLocalBackup !== false;
+      if (!firebaseAuth || !userId || !firebaseDatabase || !workspace) return;
       let snapshot;
       let reference;
       try {
         snapshot = JSON.parse(JSON.stringify(state));
-        reference = firebaseDatabase.ref("cuenta-clara-workspaces/" + currentWorkspace + "/state");
+        reference = firebaseDatabase.ref("cuenta-clara-workspaces/" + workspace + "/state");
       } catch (error) {
         console.error("No se pudo preparar la sincronización.", error);
         setSyncStatus("Error al guardar", "error");
-        showToast("Los datos están guardados en este teléfono, pero no se pudieron preparar para la nube.", true);
+        showToast(localBackupAvailable
+          ? "Los datos están guardados en este teléfono, pero no se pudieron preparar para la nube."
+          : "No se pudo preparar la copia local ni la sincronización en la nube.", true);
         return;
       }
       setSyncStatus("Sincronizando...", "offline");
-      const upload = cloudPushQueue.then(() => reference.set(snapshot));
+      const upload = cloudPushQueue.then(() => {
+        if (cloudSessionSequence !== sessionSequence || currentWorkspace !== workspace || !firebaseAuth.currentUser || firebaseAuth.currentUser.uid !== userId) return;
+        return reference.set(snapshot);
+      });
       cloudPushQueue = upload.then(() => {
-        if (state.updatedAt === snapshot.updatedAt) setSyncStatus("Datos sincronizados", "connected");
-      }).catch(error => {
+        if (cloudSessionSequence === sessionSequence && currentWorkspace === workspace && firebaseAuth.currentUser && firebaseAuth.currentUser.uid === userId && state.revision === snapshot.revision) {
+          setSyncStatus("Datos sincronizados", "connected");
+        }
+      }, error => {
         console.error("No se pudo sincronizar.", error);
-        setSyncStatus("Error al guardar", "error");
-        showToast("Los datos están guardados en este teléfono, pero no se pudieron enviar a la nube.", true);
+        if (cloudSessionSequence === sessionSequence && currentWorkspace === workspace && firebaseAuth.currentUser && firebaseAuth.currentUser.uid === userId) {
+          setSyncStatus("Error al guardar", "error");
+          showToast(localBackupAvailable
+            ? "Los datos están guardados en este teléfono, pero no se pudieron enviar a la nube."
+            : "No se pudo guardar una copia local ni enviar los datos a la nube. No cierres esta página e inténtalo de nuevo.", true);
+        }
       });
       return cloudPushQueue;
     }
 
     function saveState() {
-      try {
-        if (!currentWorkspace) throw new Error("No hay una empresa activa para guardar estos datos.");
-        state.updatedAt = new Date().toISOString();
-        localStorage.setItem(stateStorageKey(currentWorkspace), JSON.stringify(state));
-        pushCloudState();
-        return true;
-      } catch (error) {
-        console.error("No se pudieron guardar los datos.", error);
-        showToast("No se pudieron guardar los datos. Revisa el espacio disponible del navegador.", true);
+      if (!currentWorkspace) {
+        showToast("No hay una empresa activa para guardar estos datos.", true);
         return false;
       }
+      let localSaveError = null;
+      try {
+        state.updatedAt = new Date().toISOString();
+        state.revision = id();
+        localStorage.setItem(stateStorageKey(currentWorkspace), JSON.stringify(state));
+      } catch (error) {
+        localSaveError = error;
+        console.error("No se pudo actualizar la copia local.", error);
+      }
+      scheduleCloudPush(!localSaveError);
+      if (localSaveError) showToast("No se pudo guardar una copia local. Se intentará sincronizar los datos con Firebase.", true);
+      return true;
     }
+
+    window.addEventListener("online", () => scheduleCloudPush(cloudPushHasLocalBackup));
+    window.addEventListener("pagehide", () => {
+      if (!cloudPushTimer) return;
+      clearTimeout(cloudPushTimer);
+      cloudPushTimer = null;
+      pushCloudState(cloudPushHasLocalBackup);
+    });
 
     function localDateKey(date) {
       const year = date.getFullYear();
